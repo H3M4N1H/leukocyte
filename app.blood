@@ -1,0 +1,243 @@
+/// Everything around a run: pages, menus, input and the saved progress.
+namespace leukocyte
+
+@derive(Copy, Eq, Show)
+pub enum Page { Menu, Map, Custom, Play }
+
+@derive(Eq, Show)
+pub struct Save {
+    pub best: u64 = 0,
+    /// Best stars on each campaign level; 0 is not beaten.
+    pub stars: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
+    pub look: Look = Look {},
+}
+
+pub fn Save.unlocked(s: Save, i: u64) -> bool { i == 0 || s.stars[i - 1] > 0 }
+
+pub fn Save.total(s: Save) -> u64 {
+    let n: u64 = 0
+    for x in s.stars { n += x }
+    n
+}
+
+pub fn Save.to_text(s: Save) -> str {
+    let out = "best ${s.best}\nstars"
+    for x in s.stars { out.push(" $x") }
+    out.push("\nlook ${s.look.body} ${s.look.shot} ${s.look.shape} ${s.look.class}\n")
+    out
+}
+
+/// Reads a save; anything missing or out of range falls back to its default.
+pub fn Save.from_text(text: str) -> Save {
+    let s = Save {}
+    for line in text.lines() {
+        let words = line.split(" ")
+        let n: Vec<u64> = []
+        for i in 1..std.num.max(words.len(), 1) { n.push(std.num.parse_u64(words[i]) ?? 0) }
+        if words[0] == "best" && n.len() == 1 { s.best = n[0] }
+        if words[0] == "stars" && n.len() == LEVELS {
+            for i in 0..LEVELS { s.stars[i] = std.num.min(n[i], 3) }
+        }
+        if words[0] == "look" && n.len() == 4 {
+            s.look = Look { body: n[0] % COLORS, shot: n[1] % COLORS, shape: n[2] % SHAPES, class: n[3] % CLASSES }
+        }
+    }
+    s
+}
+
+pub struct App {
+    pub page: Page = .Menu,
+    pub cursor: u64 = 0,
+    pub save: Save,
+    pub game: Game,
+    /// The save changed and should be written.
+    pub dirty: bool = false,
+}
+
+pub fn App.new(w: f64, h: f64, seed: u64, move save: Save) -> App {
+    let game = Game.new(w, h, seed, save.best)
+    App { save, game }
+}
+
+/// Advances one tick and banks the result when a run ends.
+pub fn App.step(mut a: App) {
+    let was = a.game.phase
+    a.game.step()
+    if was == .Playing && a.game.phase != .Playing { a.bank() }
+}
+
+priv fn App.bank(mut a: App) {
+    if a.game.level is .Some(i) {
+        if a.game.phase == .Won && a.game.stars > a.save.stars[i] {
+            a.save.stars[i] = a.game.stars
+            a.dirty = true
+        }
+    } else if a.game.score > a.save.best {
+        a.save.best = a.game.score
+        a.dirty = true
+    }
+}
+
+priv fn App.play(mut a: App, l: Option<u64>) {
+    a.game.level = l
+    a.game.look = a.save.look
+    a.game.best = a.save.best
+    a.game.start()
+    a.page = .Play
+}
+
+priv fn App.open_map(mut a: App, at: u64) {
+    a.page = .Map
+    a.cursor = at
+}
+
+/// Leaves a run for the page it came from, keeping an abandoned endless score.
+pub fn App.leave(mut a: App) {
+    if a.page != .Play { return }
+    a.bank()
+    a.game.phase = .Title
+    if a.game.level is .Some(i) {
+        a.open_map(i)
+    } else {
+        a.page = .Menu
+        a.cursor = 1
+    }
+}
+
+priv fn turn(i: u64, n: u64, d: Dir) -> u64 {
+    if d == .Left || d == .Up { (i + n - 1) % n } else { (i + 1) % n }
+}
+
+pub fn App.move_cursor(mut a: App, d: Dir) {
+    let sideways = d == .Left || d == .Right
+    match a.page {
+        .Menu => a.cursor = turn(a.cursor, 4, d),
+        .Map => a.cursor = turn(a.cursor, LEVELS, d),
+        .Custom => if sideways {
+            let k = a.save.look
+            match a.cursor {
+                0 => k.class = turn(k.class, CLASSES, d),
+                1 => k.body = turn(k.body, COLORS, d),
+                2 => k.shot = turn(k.shot, COLORS, d),
+                _ => k.shape = turn(k.shape, SHAPES, d),
+            }
+            a.save.look = k
+            a.dirty = true
+        } else {
+            a.cursor = turn(a.cursor, 4, d)
+        },
+        .Play => a.game.press(d),
+    }
+}
+
+/// Enter: returns `true` to quit.
+pub fn App.choose(mut a: App) -> bool {
+    match a.page {
+        .Menu => match a.cursor {
+            0 => {
+                // Open on the furthest level reached.
+                let at: u64 = 0
+                for i in 0..LEVELS { if a.save.unlocked(i) { at = i } }
+                a.open_map(at)
+            }
+            1 => a.play(.None),
+            2 => {
+                a.page = .Custom
+                a.cursor = 0
+            }
+            _ => { return true }
+        },
+        .Map => if a.save.unlocked(a.cursor) { a.play(.Some(a.cursor)) },
+        .Custom => {
+            a.page = .Menu
+            a.cursor = 2
+        }
+        .Play => match a.game.phase {
+            .Won => {
+                let won = a.game.level ?? 0
+                a.leave()
+                a.open_map(std.num.min(won + 1, LEVELS - 1))
+            }
+            .Over => a.game.start(),
+            .Paused => a.game.phase = .Playing,
+            _ => { let _ = a.game.pulse() }
+        },
+    }
+    false
+}
+
+/// Q or Escape on a menu: returns `true` to quit.
+pub fn App.back(mut a: App) -> bool {
+    match a.page {
+        .Menu => { return true }
+        .Map => {
+            a.page = .Menu
+            a.cursor = 0
+        }
+        .Custom => {
+            a.page = .Menu
+            a.cursor = 2
+        }
+        .Play => a.leave(),
+    }
+    false
+}
+
+pub fn App.toggle_pause(mut a: App) {
+    if a.game.phase == .Playing { a.game.phase = .Paused } else if a.game.phase == .Paused { a.game.phase = .Playing }
+}
+
+priv fn direction(key: u32) -> Option<Dir> {
+    if key == terminal.KEY_UP || key == 'w' || key == 'k' { return .Some(.Up) }
+    if key == terminal.KEY_DOWN || key == 's' || key == 'j' { return .Some(.Down) }
+    if key == terminal.KEY_LEFT || key == 'a' || key == 'h' { return .Some(.Left) }
+    if key == terminal.KEY_RIGHT || key == 'd' || key == 'l' { return .Some(.Right) }
+    .None
+}
+
+/// Applies one terminal event; returns `true` to quit.
+pub fn handle(mut a: App, ev: terminal.Event) -> bool {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            let key = if code >= 'A' && code <= 'Z' { code + 32 } else { code }
+            if kind == terminal.KEY_RELEASE {
+                if direction(key) is .Some(d) { a.game.release(d) }
+                return false
+            }
+            if code == 3 || key == 'c' && mods & terminal.MOD_CTRL != 0 { return true }
+            if direction(key) is .Some(d) {
+                a.move_cursor(d)
+                return false
+            }
+            if kind != terminal.KEY_PRESS { return false }
+            if key == terminal.KEY_ENTER { return a.choose() }
+            if key == ' ' {
+                // Space never restarts or skips a result screen: it is the mid-fight button.
+                if a.page != .Play { return a.choose() }
+                let _ = a.game.pulse()
+                return false
+            }
+            if key == 'q' { return a.back() }
+            if key == terminal.KEY_ESCAPE && a.page != .Play { return a.back() }
+            if key == 'p' || key == terminal.KEY_ESCAPE { a.toggle_pause() }
+            false
+        }
+        .Mouse { kind, col, row, .. } => {
+            if a.page != .Play { return false }
+            if kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_DRAG {
+                a.game.target = .Some((col.to_f64(), row.to_f64() * 2.0 - 1.0))
+            } else if kind == terminal.MOUSE_PRESS {
+                let _ = a.game.pulse()
+            }
+            false
+        }
+        .Focus { gained } => {
+            if !gained {
+                a.game.held = [0, 0, 0, 0]
+                if a.game.phase == .Playing { a.game.phase = .Paused }
+            }
+            false
+        }
+        _ => false,
+    }
+}

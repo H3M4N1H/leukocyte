@@ -1,0 +1,92 @@
+/// The terminal host: input, the 30 Hz clock and the saved progress.
+namespace leukocyte
+
+const FRAME_NS: u64 = 33333333
+
+priv fn save_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    .Some(std.path.join(home, ".local/share/leukocyte"))
+}
+
+priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+/// Loads progress, taking the score from the first version's `best` file if that is all there is.
+priv fn load(dir: str) -> Save needs { std.sys.Fs } {
+    if read_file(std.path.join(dir, "save")) is .Some(text) { return Save.from_text(text) }
+    let old = read_file(std.path.join(dir, "best")) ?? "0"
+    Save { best: std.num.parse_u64(old.trim()) ?? 0 }
+}
+
+/// Writes progress; returns whether that worked.
+priv fn store(dir: str, save: Save) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "save"), save.to_text())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The layout is empty: `paint` draws every cell itself.
+priv fn blank(mut v: tui.View<u8>) { v.text("", .{ dim: true }) }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let dir = save_dir()
+        let save = if dir is .Some(d) { load(d) } else { Save {} }
+        let config = tui.RunConfig { title: "Leukocyte" }
+        let rt = tui.Runtime.new<u8>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let host = tui.open_host(config)
+        if !host.is_tty() {
+            let _ = terminal.Host.close(move host)
+            std.sys.Stdio.eprintln("leukocyte: run this in a terminal")
+            return 1
+        }
+        let size = host.size()
+        if size.ws_col > 0 && size.ws_row > 0 { rt.resize(size.ws_col, size.ws_row) }
+        let app = App.new(rt.cols.to_f64(), rt.rows.to_f64() * 2.0 - 2.0, std.time.wall_ns().to_u64(), move save)
+        let screen = Screen.new()
+        let scratch: [u8; 4096] = [0; 4096]
+        let events: Vec<terminal.Event> = []
+        let next = host.now()
+        let ok = true
+        let quit = false
+        while ok && !quit && host.is_tty() {
+            if rt.modes.want != 0 && !host.apply(mut rt.modes) { ok = false }
+            let now = host.now()
+            if ok && now >= next {
+                // After a stall, carry on from now instead of fast-forwarding.
+                next = if now > next + FRAME_NS * 4 { now + FRAME_NS } else { next + FRAME_NS }
+                app.game.resize(rt.cols.to_f64(), rt.rows.to_f64() * 2.0 - 2.0)
+                app.step()
+                if app.dirty {
+                    app.dirty = false
+                    if dir is .Some(d) { let _ = store(d, app.save) }
+                }
+                let _ = rt.render_with_canvas(
+                    now,
+                    { mut v => blank(mut v) },
+                    { _, _, mut grid => paint(mut screen, app, mut grid) },
+                )
+                ok = rt.flush(mut host)
+            }
+            if ok {
+                let ready = rt.poll_host(mut host, wake, next, mut scratch)
+                if ready < 0 { ok = false }
+                events.clear()
+                rt.step_bytes([], host.now(), mut events)
+                for ev in events {
+                    let _ = rt.route_event(ev)
+                    if handle(mut app, ev) { quit = true }
+                }
+            }
+        }
+        let closed = terminal.Host.close(move host)
+        app.leave()
+        if app.dirty && dir is .Some(d) { let _ = store(d, app.save) }
+        if ok && closed == 0 { 0 } else { 1 }
+    }
+}

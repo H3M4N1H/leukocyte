@@ -1,0 +1,271 @@
+namespace leukocyte
+
+priv fn playing() -> Game {
+    let g = Game.new(120.0, 60.0, 7, 0)
+    g.start()
+    g.safe = 0
+    // Off the spawn beat, so a single step adds nothing.
+    g.tick = 1
+    g
+}
+
+test "start resets the run and keeps the best score" {
+    let g = Game.new(120.0, 60.0, 7, 900)
+    g.score = 50
+    g.hp = 3
+    g.start()
+    assert g.phase == .Playing && g.best == 900 && g.score == 0 && g.hp == MAX_HP
+}
+
+test "held key moves the cell and it stays in the vessel" {
+    let g = playing()
+    let before = g.y
+    g.press(.Up)
+    g.step()
+    assert g.y < before
+    for _ in 0..300 {
+        g.press(.Up)
+        g.safe = 10
+        g.step()
+    }
+    assert g.y >= 7.0
+}
+
+test "release stops movement once the terminal reports releases" {
+    let g = playing()
+    g.release(.Up)
+    g.press(.Down)
+    assert g.held[1] == std.u64.MAX
+    g.release(.Down)
+    assert g.held[1] == 0
+}
+
+test "shots kill a bacterium and score" {
+    let g = playing()
+    g.spawn(.Bacterium, 30.0)
+    g.enemies[0].x = 60.0
+    g.enemies[0].hp = 1
+    g.shots.push(Shot { x: 57.0, y: 30.0, vx: 3.0, vy: 0.0 })
+    g.step()
+    assert g.score == 10 && g.kills == 1 && g.enemies.is_empty()
+}
+
+test "an escaped germ costs health" {
+    let g = playing()
+    g.spawn(.Bacterium, 10.0)
+    g.enemies[0].x = -3.0
+    g.step()
+    assert g.hp == MAX_HP - 5 && g.enemies.is_empty() && g.score == 0
+}
+
+test "touching a germ hurts once, then grants safety" {
+    let g = playing()
+    for _ in 0..2 {
+        g.spawn(.Bacterium, g.y)
+        let last = g.enemies.len() - 1
+        g.enemies[last].x = g.x
+    }
+    g.step()
+    assert g.hp == MAX_HP - 15 && g.safe == 40
+}
+
+test "red cells charge the pulse and the pulse hits each enemy once" {
+    let g = playing()
+    assert !g.pulse()
+    g.cells.push(RedCell { x: g.x, y: g.y, v: 0.0 })
+    g.step()
+    assert g.charge == 2
+    g.charge = MAX_CHARGE
+    g.spawn(.Boss, 30.0)
+    g.enemies[0].x = 50.0
+    let hp = g.enemies[0].hp
+    assert g.pulse() && g.charge == 0
+    g.safe = 100
+    g.x = 5.0
+    g.y = 52.0
+    for _ in 0..12 { g.step() }
+    assert g.enemies[0].hp <= hp - 15 && g.enemies[0].hp > hp - 30
+}
+
+test "losing all health ends the run and records the best" {
+    let g = playing()
+    g.score = 123
+    g.hurt(500)
+    assert g.phase == .Over && g.hp == 0 && g.best == 123
+}
+
+test "every third wave brings a boss" {
+    let g = playing()
+    g.wave = 2
+    g.tick = WAVE_TICKS
+    g.safe = 50
+    g.step()
+    assert g.wave == 3 && g.enemies.any { e => e.kind == .Boss }
+}
+
+test "long random runs never trap at any size" (seed: u64) {
+    let g = Game.new(60.0 + seed.to_f64() * 20.0, 34.0 + seed.to_f64() * 8.0, seed, 0)
+    let keys = std.rand.seeded(seed)
+    g.start()
+    for _ in 0..4000 {
+        match keys.below(12) {
+            0 => g.press(.Up),
+            1 => g.press(.Down),
+            2 => g.press(.Left),
+            3 => g.press(.Right),
+            4 => { let _ = g.pulse() }
+            _ => {}
+        }
+        // Keep the run alive so later waves and bosses are reached.
+        g.hp = MAX_HP
+        g.step()
+        assert g.hp >= 0 && g.x >= 0.0 && g.x <= g.w && g.y >= 0.0 && g.y <= g.h
+    }
+    assert g.wave > 5 && g.score > 0
+}
+
+test "every screen paints, including tiny ones" {
+    let kinds: [Kind; 5] = [.Bacterium, .Virus, .Parasite, .Fungus, .Boss]
+    let items: [Item; 6] = [.Antibody, .Shield, .Vitamin, .Rapid, .Fever, .Oxygen]
+    let phases: [Phase; 5] = [.Title, .Playing, .Paused, .Won, .Over]
+    let pages: [Page; 4] = [.Menu, .Map, .Custom, .Play]
+    let sizes: [(u64, u64); 4] = [(5, 2), (60, 18), (80, 24), (200, 55)]
+    for size in sizes {
+        let grid = terminal.new_grid(size.0, size.1)
+        let screen = Screen.new()
+        for page in pages {
+            for n in 0..LEVELS {
+                let a = App.new(size.0.to_f64(), size.1.to_f64() * 2.0 - 2.0, 1, Save {})
+                for k in kinds { a.game.spawn(k, 20.0) }
+                for item in items { a.game.pickups.push(Pickup { item, x: 30.0, y: 9.0 }) }
+                a.page = page
+                a.cursor = if page == .Map { n } else { n % 4 }
+                a.game.level = if n < 4 { .None } else { .Some(n) }
+                a.game.phase = phases[n % 5]
+                a.game.shield = 3
+                a.save.look = Look { body: n, shot: n, shape: n % SHAPES, class: n % CLASSES }
+                a.step()
+                paint(mut screen, a, mut grid)
+                // Column 0 holds the size warning, or the header's left margin.
+                assert terminal.cell_text(grid, 0, 0) == if size.0 < 60 { "L" } else { " " }
+            }
+        }
+    }
+}
+
+priv fn key(c: u32) -> terminal.Event {
+    terminal.Event.Key { code: c, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+test "menus lead into a level, and winning opens the next" {
+    let a = App.new(120.0, 60.0, 7, Save {})
+    assert !handle(mut a, key(terminal.KEY_ENTER)) && a.page == .Map && a.cursor == 0
+    // Level 2 is locked at first.
+    handle_ok(mut a, terminal.KEY_RIGHT)
+    handle_ok(mut a, terminal.KEY_ENTER)
+    assert a.page == .Map
+    handle_ok(mut a, terminal.KEY_LEFT)
+    handle_ok(mut a, terminal.KEY_ENTER)
+    assert a.page == .Play && a.game.level == .Some(0) && a.game.phase == .Playing
+    handle_ok(mut a, 'p')
+    assert a.game.phase == .Paused
+    handle_ok(mut a, 'p')
+    a.game.finale = true
+    a.game.tick = 1
+    a.step()
+    assert a.game.phase == .Won && a.save.stars[0] == 3 && a.dirty
+    handle_ok(mut a, terminal.KEY_ENTER)
+    assert a.page == .Map && a.cursor == 1 && a.save.unlocked(1) && !a.save.unlocked(2)
+    handle_ok(mut a, 'q')
+    assert a.page == .Menu && handle(mut a, key('q'))
+}
+
+priv fn handle_ok(mut a: App, c: u32) needs { std.test.Asserts } { assert !handle(mut a, key(c)) }
+
+test "endless keeps its own best, even when abandoned" {
+    let a = App.new(120.0, 60.0, 7, Save { best: 100 })
+    handle_ok(mut a, terminal.KEY_DOWN)
+    handle_ok(mut a, terminal.KEY_ENTER)
+    assert a.page == .Play && a.game.level is .None
+    a.game.score = 250
+    handle_ok(mut a, 'q')
+    assert a.page == .Menu && a.save.best == 250 && a.dirty
+}
+
+test "customising changes the cell you play" {
+    let a = App.new(120.0, 60.0, 7, Save {})
+    a.page = .Custom
+    handle_ok(mut a, terminal.KEY_RIGHT)
+    assert a.save.look.class == 1 && a.dirty
+    handle_ok(mut a, terminal.KEY_ENTER)
+    handle_ok(mut a, terminal.KEY_UP)
+    handle_ok(mut a, terminal.KEY_ENTER)
+    assert a.game.max_hp == 140 && a.game.hp == 140 && a.game.shield == 2
+}
+
+test "saves round trip and shrug off damage" {
+    let s = Save { best: 1234, stars: [3, 2, 1, 0, 0, 0, 0, 0], look: Look { body: 7, shot: 2, shape: 3, class: 1 } }
+    assert Save.from_text(s.to_text()) == s
+    assert Save.from_text("") == Save {}
+    assert Save.from_text("best x\nstars 9\nlook 99 99 99 99\n\n???").look.body == 99 % COLORS
+}
+
+test "shields absorb hits but not escaped germs" {
+    let g = playing()
+    g.take(.Shield)
+    g.hit(30)
+    assert g.hp == MAX_HP && g.shield == 0
+    g.take(.Shield)
+    g.hurt(5)
+    assert g.hp == MAX_HP - 5 && g.shield == 1
+}
+
+test "items do what they say" {
+    let g = playing()
+    g.hp = 50
+    g.take(.Vitamin)
+    g.take(.Antibody)
+    g.take(.Oxygen)
+    g.take(.Rapid)
+    g.take(.Fever)
+    for _ in 0..9 { g.take(.Shield) }
+    assert g.hp == 75 && g.power == 2 && g.charge == MAX_CHARGE && g.rapid > 0 && g.fever > 0 && g.shield == MAX_SHIELD
+}
+
+/// Plays by lining up with the nearest germ; returns the wave reached within `ticks`.
+priv fn bot_run(seed: u64, ticks: u64, l: Option<u64>) -> (u64, Phase, i64) {
+    let g = Game.new(130.0, 78.0, seed, 0)
+    g.level = l
+    g.start()
+    for _ in 0..ticks {
+        let (near_x, aim): (f64, f64) = (999.0, 39.0)
+        for e in g.enemies {
+            if e.x < near_x && e.x > g.x + 4.0 {
+                near_x = e.x
+                aim = e.y
+            }
+        }
+        g.target = .Some((20.0, aim))
+        let _ = g.pulse()
+        g.step()
+        if g.phase != .Playing { break }
+    }
+    (g.wave, g.phase, g.hp)
+}
+
+test "the game is winnable early and deadly late" (seed: u64) {
+    let (wave, phase, _) = dbg(bot_run(seed, 60000, .None))
+    assert wave >= 3 && phase == .Over
+}
+
+test "every level can be won and always ends" {
+    for l in 0..LEVELS {
+        let wins: u64 = 0
+        for seed in 0..12 {
+            let (_, phase, _) = bot_run(seed, 20000, .Some(l))
+            assert phase == .Won || phase == .Over
+            if phase == .Won { wins += 1 }
+        }
+        assert dbg(wins) > 0
+    }
+}

@@ -1,0 +1,474 @@
+/// Draws the game: a pixel buffer at two pixels per cell (`▀`), then text on top.
+namespace leukocyte
+
+pub struct Screen { pub w: i64, pub h: i64, px: Vec<u32> }
+
+pub fn Screen.new() -> Screen { Screen { w: 0, h: 0, px: [] } }
+
+priv fn Screen.fit(mut s: Screen, w: i64, h: i64) {
+    if s.w == w && s.h == h { return }
+    s.w = w
+    s.h = h
+    s.px = Vec.filled<u32>((w * h).to_u64(), 0)
+}
+
+/// Blends `b` over `a`, where `t` is 0 (all `a`) to 256 (all `b`).
+pub fn mix(a: u32, b: u32, t: u32) -> u32 requires t <= 256 {
+    let k = 256 - t
+    let r = ((a >> 16 & 255) * k + (b >> 16 & 255) * t) >> 8
+    let g = ((a >> 8 & 255) * k + (b >> 8 & 255) * t) >> 8
+    let bl = ((a & 255) * k + (b & 255) * t) >> 8
+    r << 16 | g << 8 | bl
+}
+
+priv fn Screen.dot(mut s: Screen, x: i64, y: i64, c: u32, t: u32) {
+    if x < 0 || y < 0 || x >= s.w || y >= s.h { return }
+    let i = (y * s.w + x).to_u64()
+    s.px[i] = mix(s.px[i], c, t)
+}
+
+priv fn cellof(v: f64) -> i64 { std.f64.floor(v).to_i64() }
+
+/// A filled ellipse that fades from `inner` in the middle to `outer` at the rim.
+priv fn Screen.blob(mut s: Screen, cx: f64, cy: f64, rx: f64, ry: f64, inner: u32, outer: u32) {
+    for y in cellof(cy - ry)..=cellof(cy + ry) + 1 {
+        for x in cellof(cx - rx)..=cellof(cx + rx) + 1 {
+            let dx = (x.to_f64() - cx) / rx
+            let dy = (y.to_f64() - cy) / ry
+            let d = dx * dx + dy * dy
+            if d <= 1.0 { s.dot(x, y, mix(inner, outer, (d * 256.0).to_u32()), 256) }
+        }
+    }
+}
+
+priv fn Screen.ring(mut s: Screen, cx: f64, cy: f64, r: f64, c: u32, t: u32) {
+    let n = (r * 7.0).to_u64() + 8
+    for i in 0..n {
+        let a = i.to_f64() * 6.28318 / n.to_f64()
+        s.dot(cellof(cx + std.f64.cos(a) * r), cellof(cy + std.f64.sin(a) * r), c, t)
+    }
+}
+
+/// How far the heartbeat has squeezed the vessel, 0 to 1: two thumps, then rest.
+priv fn beat(clock: u64) -> f64 {
+    let p = clock % 30
+    if p < 5 { 1.0 - p.to_f64() * 0.2 } else if p >= 8 && p < 12 { 0.6 - (p - 8).to_f64() * 0.15 } else { 0.0 }
+}
+
+/// The blood and wall colours: the level's, or in endless mode a new organ every three waves.
+priv fn scene(g: Game) -> Level {
+    if g.level is .Some(i) { level(i) } else { level((g.wave - 1) / 3 % LEVELS) }
+}
+
+priv fn draw_vessel(mut s: Screen, clock: u64, wall: u32, deep: u32) {
+    let squeeze = beat(clock)
+    let t = (clock / 2).to_f64()
+    let half = s.h.to_f64() * 0.5
+    for y in 0..s.h {
+        let d = std.f64.abs(y.to_f64() - half) / half
+        let base = mix(deep, mix(deep, 0, 160), (d * 256.0).to_u32())
+        for x in 0..s.w { s.px[(y * s.w + x).to_u64()] = base }
+    }
+    for x in 0..s.w {
+        let fx = x.to_f64()
+        let edge = 3.0 + std.f64.sin(fx * 0.09 + t * 0.05) * 1.2 + squeeze * 1.4
+        for y in 0..=cellof(edge) {
+            let c = mix(wall, mix(wall, 0, 130), (256.0 * y.to_f64() / (edge + 1.0)).to_u32())
+            s.dot(x, y, c, 256)
+            s.dot(x, s.h - 1 - y, c, 256)
+        }
+    }
+    // Plasma specks: a fixed scatter that slides past at three depths.
+    for i in 0i64..40 {
+        let depth = i % 3 + 1
+        let y = 6 + i * 37 % std.num.max(s.h - 12, 1)
+        let x = s.w - 1 - (i * 53 + clock.to_i64() * depth / 3) % s.w
+        s.dot(x, y, wall, 50 * depth.to_u32())
+    }
+}
+
+priv fn draw_enemy(mut s: Screen, e: Enemy) {
+    let c = if e.flash > 0 { 0xFFFFFF } else { enemy_color(e.kind) }
+    let t = e.age.to_f64()
+    match e.kind {
+        .Bacterium => {
+            s.blob(e.x, e.y, 4.2, 2.4, c, mix(c, 0x123A12, 130))
+            for i in 0i64..4 {
+                let wag = std.f64.sin(t * 0.5 + i.to_f64()) * 1.2
+                s.dot(cellof(e.x) + 5 + i, cellof(e.y + wag), c, 150)
+            }
+            s.dot(cellof(e.x) - 2, cellof(e.y), 0x10240C, 256)
+        }
+        .Virus => {
+            for i in 0..8 {
+                let a = i.to_f64() * 0.7854 + t * 0.08
+                s.dot(cellof(e.x + std.f64.cos(a) * 3.8), cellof(e.y + std.f64.sin(a) * 3.8), 0xFF9CEE, 256)
+            }
+            s.blob(e.x, e.y, 2.6, 2.6, c, mix(c, 0x3C0A5E, 130))
+        }
+        .Parasite => {
+            for i in 0i64..6 {
+                let k = 5 - i
+                let y = e.y + std.f64.sin(t * 0.25 + k.to_f64() * 0.8) * 1.8
+                s.blob(e.x + k.to_f64() * 2.4, y, 2.3, 2.3, c, mix(c, 0x6B3A00, 150))
+            }
+            s.dot(cellof(e.x) - 1, cellof(e.y) - 1, 0x200000, 256)
+        }
+        .Fungus => {
+            s.blob(e.x + 1.0, e.y + 2.0, 1.6, 2.6, 0xF2D9B0, 0xA07848)
+            s.blob(e.x, e.y - 1.0, 4.4, 2.4, c, mix(c, 0x5A1E00, 150))
+            s.dot(cellof(e.x) - 2, cellof(e.y) - 1, 0xFFF0D0, 256)
+            s.dot(cellof(e.x) + 2, cellof(e.y) - 2, 0xFFF0D0, 256)
+        }
+        .Boss => {
+            for i in 0..14 {
+                let a = i.to_f64() * 0.4488 + t * 0.02
+                let r = 10.5 + std.f64.sin(t * 0.2 + i.to_f64()) * 1.3
+                s.blob(e.x + std.f64.cos(a) * r, e.y + std.f64.sin(a) * r, 1.5, 1.5, 0xFF4D6D, 0x8E1135)
+            }
+            s.blob(e.x, e.y, 9.0, 9.0, c, 0x07393A)
+            s.blob(e.x - 3.0, e.y - 1.0, 2.6, 2.6, 0xFFF7C2, 0xE0B030)
+            s.blob(e.x - 4.0, e.y - 1.0, 1.1, 1.1, 0x100000, 0x100000)
+        }
+    }
+}
+
+/// The player's cell at `k` times its normal size.
+priv fn draw_cell(mut s: Screen, x: f64, y: f64, k: f64, clock: u64, look: Look) {
+    let t = clock.to_f64()
+    let c = color(look.body)
+    let rim = mix(c, 0x40306A, 70)
+    match look.shape {
+        0 => for i in 0..7 {
+            let a = i.to_f64() * 0.8976 + t * 0.05
+            let r = (3.6 + std.f64.sin(t * 0.22 + i.to_f64() * 1.9) * 0.7) * k
+            s.blob(x + std.f64.cos(a) * r, y + std.f64.sin(a) * r, 1.4 * k, 1.4 * k, c, rim)
+        },
+        1 => for i in 0..8 {
+            let a = i.to_f64() * 0.7854 + t * 0.04
+            for j in 0..3 {
+                let r = (4.0 + j.to_f64() * 0.8) * k
+                s.blob(x + std.f64.cos(a) * r, y + std.f64.sin(a) * r, 0.7 * k, 0.7 * k, c, rim)
+            }
+        },
+        3 => for i in 0..3 {
+            let a = i.to_f64() * 2.0944 + t * 0.12
+            s.blob(x + std.f64.cos(a) * 5.6 * k, y + std.f64.sin(a) * 5.6 * k, 1.1 * k, 1.1 * k, c, rim)
+        },
+        _ => {}
+    }
+    s.blob(x, y, 4.2 * k, 4.0 * k, mix(c, 0xFFFFFF, 140), rim)
+    s.blob(x - 0.8 * k, y - 0.6 * k, 1.5 * k, 1.3 * k, 0x7A5CD6, 0x5A3FB0)
+    s.blob(x + 1.0 * k, y + 1.0 * k, 1.3 * k, 1.2 * k, 0x7A5CD6, 0x5A3FB0)
+}
+
+priv fn draw_player(mut s: Screen, g: Game) {
+    for i in 0..g.shield { s.ring(g.x, g.y, 7.0 + i.to_f64() * 1.4, 0x6FB7FF, 170) }
+    if g.safe > 0 && g.safe / 3 % 2 == 1 { return }
+    draw_cell(mut s, g.x, g.y, 1.0, g.clock, g.look)
+    if g.charge == MAX_CHARGE { s.ring(g.x, g.y, 6.0, 0xFF8A8A, if g.clock / 6 % 2 == 0 { 220 } else { 90 }) }
+}
+
+pub fn Screen.draw(mut s: Screen, g: Game) {
+    let place = scene(g)
+    draw_vessel(mut s, g.clock, place.wall, place.deep)
+    let tracer = color(g.look.shot)
+    for c in g.cells {
+        s.blob(c.x, c.y, 3.4, 2.6, 0x9E1020, 0xFF4048)
+    }
+    for p in g.pickups {
+        let c = item_color(p.item)
+        s.ring(p.x, p.y, 3.6, c, 200)
+        s.blob(p.x, p.y, 2.0, 2.0, 0xFFFFFF, c)
+    }
+    for b in g.shots {
+        s.dot(cellof(b.x), cellof(b.y), 0xFFFFFF, 256)
+        s.dot(cellof(b.x) - 1, cellof(b.y), tracer, 220)
+        s.dot(cellof(b.x) - 2, cellof(b.y), tracer, 100)
+    }
+    for e in g.enemies { draw_enemy(mut s, e) }
+    for b in g.spores { s.blob(b.x, b.y, 1.5, 1.5, 0xFFE66D, 0xFF4D6D) }
+    for p in g.sparks {
+        s.dot(cellof(p.x), cellof(p.y), p.color, std.num.min(p.life * 24, 256).to_u32())
+    }
+    if g.pulse_r > 0.0 {
+        s.ring(g.pulse_x, g.pulse_y, g.pulse_r, 0xFFFFFF, 230)
+        s.ring(g.pulse_x, g.pulse_y, g.pulse_r - 1.5, 0xFF8A8A, 150)
+    }
+    if g.phase == .Playing || g.phase == .Paused { draw_player(mut s, g) }
+}
+
+priv fn glyph(c: u8) -> [u8; 5] {
+    match c {
+        'L' => [16, 16, 16, 16, 31],
+        'E' => [31, 16, 30, 16, 31],
+        'U' => [17, 17, 17, 17, 14],
+        'K' => [17, 18, 28, 18, 17],
+        'O' => [14, 17, 17, 17, 14],
+        'C' => [15, 16, 16, 16, 15],
+        'Y' => [17, 10, 4, 4, 4],
+        'T' => [31, 4, 4, 4, 4],
+        _ => [0, 0, 0, 0, 0],
+    }
+}
+
+priv fn Screen.logo(mut s: Screen, top: i64) {
+    let word = "LEUKOCYTE"
+    let left = (s.w - 53) / 2
+    for i in 0..word.len() {
+        let rows = glyph(word.byte(i))
+        for r in 0i64..10 {
+            let bits = rows[(r / 2).to_u64()]
+            for b in 0i64..5 {
+                if bits >> (4 - b).to_u8() & 1 == 1 {
+                    s.dot(left + i.to_i64() * 6 + b, top + r, mix(0xFFFFFF, 0xFF4048, (r * 25).to_u32()), 256)
+                }
+            }
+        }
+    }
+}
+
+priv fn write(mut grid: terminal.Grid, col: i64, row: i64, text: str, fg: u32, bg: u32) {
+    if row < 0 || row >= grid.rows.to_i64() { return }
+    let style = terminal.style_full(terminal.hex_color(fg), terminal.hex_color(bg), terminal.ATTR_BOLD)
+    let _ = terminal.put_str_signed(mut grid, col, row, text, style)
+}
+
+priv fn centered(mut grid: terminal.Grid, row: i64, text: str, fg: u32) {
+    let col = (grid.cols.to_i64() - std.text.str_width(text).to_i64()) / 2
+    write(mut grid, col, row, text, fg, 0x1E040B)
+}
+
+priv fn meter(n: u64, of: u64, width: u64) -> str {
+    let full = (n * width + of - 1) / of
+    let out = ""
+    for i in 0..width { out.push(if i < full { "█" } else { "░" }) }
+    out
+}
+
+priv fn hud(mut grid: terminal.Grid, g: Game) {
+    let bg = 0x12020A
+    for x in 0..grid.cols { write(mut grid, x.to_i64(), 0, " ", bg, bg) }
+    let hp = g.hp.to_u64()
+    let max = g.max_hp.to_u64()
+    let place = scene(g)
+    let hp_color = if hp * 2 > max { 0x7ED957 } else if hp * 4 > max { 0xFFC145 } else { 0xFF4048 }
+    write(mut grid, 1, 0, "♥ ${meter(hp, max, 10)} $hp", hp_color, bg)
+    let full = g.charge == MAX_CHARGE
+    write(mut grid, 18, 0, "O₂ ${meter(g.charge, MAX_CHARGE, 10)}", if full { 0xFFFFFF } else { 0xFF8A8A }, bg)
+    if full { write(mut grid, 32, 0, "SPACE!", 0xFFE66D, bg) }
+    write(mut grid, 40, 0, "GUN ${g.power}", 0x8BE9FD, bg)
+    write(mut grid, 47, 0, if g.level is .Some(_) { "WAVE ${g.wave}/${place.waves}" } else { "WAVE ${g.wave}" }, 0xC77DFF, bg)
+    let right = if g.level is .Some(_) { "${g.score} " } else { "${g.score}  BEST ${std.num.max(g.best, g.score)} " }
+    write(mut grid, std.num.max(grid.cols.to_i64() - right.len().to_i64(), 56), 0, right, 0xFFFFFF, bg)
+}
+
+priv fn effects(mut grid: terminal.Grid, g: Game) {
+    let col: i64 = 1
+    let tags: [(str, u64, u32); 3] = [
+        ("SHIELD x${g.shield}", g.shield, 0x6FB7FF),
+        ("RAPID ${g.rapid / 30 + 1}s", g.rapid, 0xFFE66D),
+        ("FEVER ${g.fever / 30 + 1}s", g.fever, 0xFF7B54),
+    ]
+    for t in tags {
+        if t.1 > 0 {
+            write(mut grid, col, 1, " ${t.0} ", t.2, 0x12020A)
+            col += 13
+        }
+    }
+    for e in g.enemies {
+        if e.kind == .Boss {
+            let name = if g.level == .Some(LEVELS - 1) { "PATIENT ZERO" } else { "SUPERBUG" }
+            let hp = std.num.max(e.hp, 0).to_u64()
+            centered(mut grid, grid.rows.to_i64() - 1, " $name ${meter(hp, e.max_hp.to_u64(), 24)} ", 0xFF4D6D)
+        }
+    }
+}
+
+/// Draws the current page's picture, without its text, at `w` by `h` pixels.
+pub fn Screen.render(mut s: Screen, app: App, w: i64, h: i64) {
+    s.fit(w, h)
+    match app.page {
+        .Play => s.draw(app.game),
+        .Menu => {
+            draw_vessel(mut s, app.game.clock, 0xB3202C, 0x3A0710)
+            s.logo(s.h / 2 - 16)
+        }
+        .Map => s.draw_map(app),
+        .Custom => {
+            draw_vessel(mut s, app.game.clock, 0x6A3FA0, 0x160A2A)
+            // Beside the options, or above them on a tall screen.
+            let (fx, fy): (f64, f64) = if s.w < s.h { (0.45, 0.2) } else { (0.72, 0.36) }
+            let (x, y) = (s.w.to_f64() * fx, s.h.to_f64() * fy)
+            draw_cell(mut s, x, y, 1.8, app.game.clock, app.save.look)
+            let shot = color(app.save.look.shot)
+            for i in 0i64..3 {
+                let bx = cellof(x) + 13 + (i * 6 + app.game.clock.to_i64()) % 18
+                for j in 0i64..3 { s.dot(bx + j, cellof(y), mix(shot, 0xFFFFFF, (j * 80).to_u32()), 256) }
+            }
+        }
+    }
+}
+
+/// Paints a whole frame into `grid`.
+pub fn paint(mut s: Screen, app: App, mut grid: terminal.Grid) {
+    let (cols, rows) = (grid.cols.to_i64(), grid.rows.to_i64())
+    if cols < 60 || rows < 18 {
+        write(mut grid, 0, 0, "Leukocyte needs 60x18, this is ${cols}x${rows}", 0xFFFFFF, 0x3A0710)
+        return
+    }
+    s.render(app, cols, (rows - 1) * 2)
+    for y in 1..rows {
+        for x in 0..cols {
+            let top = s.px[((y * 2 - 2) * cols + x).to_u64()]
+            let low = s.px[((y * 2 - 1) * cols + x).to_u64()]
+            let style = terminal.style_fg_bg(terminal.hex_color(top), terminal.hex_color(low))
+            terminal.put_char(mut grid, x.to_u64(), y.to_u64(), std.text.Char('▀'), style)
+        }
+    }
+    match app.page {
+        .Play => {
+            hud(mut grid, app.game)
+            effects(mut grid, app.game)
+            play_text(mut grid, app.game, rows / 2)
+        }
+        .Menu => {
+            header(mut grid, " LEUKOCYTE   Stars ${app.save.total()}/${LEVELS * 3}   Endless best ${app.save.best}")
+            menu_text(mut grid, app.cursor, rows / 2)
+        }
+        .Map => map_text(mut grid, app, rows)
+        .Custom => custom_text(mut grid, app, cols, rows)
+    }
+}
+
+priv fn header(mut grid: terminal.Grid, text: str) {
+    for x in 0..grid.cols { write(mut grid, x.to_i64(), 0, " ", 0x12020A, 0x12020A) }
+    write(mut grid, 0, 0, text, 0xFFFFFF, 0x12020A)
+}
+
+priv fn option_text(text: str, on: bool) -> str { if on { " ▶ $text ◀ " } else { "   $text   " } }
+
+priv fn menu_text(mut grid: terminal.Grid, cursor: u64, mid: i64) {
+    let items: [str; 4] = ["CAMPAIGN", "ENDLESS", "CUSTOMISE", "QUIT"]
+    for i in 0..4 {
+        centered(mut grid, mid + i.to_i64(), option_text(items[i], i == cursor), if i == cursor { 0xFFE66D } else { 0xCFC9F5 })
+    }
+    centered(mut grid, mid + 5, " Move: arrows, WASD or mouse   SPACE: shockwave   P: pause ", 0xFF8A8A)
+    centered(mut grid, mid + 6, " You are a white blood cell. Let nothing past. ", 0x7ED957)
+}
+
+/// Where level `i` sits on the map, in pixels: a vein that snakes across the screen, or climbs a
+/// tall one.
+pub fn map_spot(w: i64, h: i64, i: u64) -> (f64, f64) {
+    if w < h {
+        let rise = h.to_f64() * 0.60 / (LEVELS - 1).to_f64()
+        return (w.to_f64() * (if i % 2 == 0 { 0.3 } else { 0.7 }), h.to_f64() * 0.72 - rise * i.to_f64())
+    }
+    let step = (w - 16).to_f64() / (LEVELS - 1).to_f64()
+    (8.0 + step * i.to_f64(), h.to_f64() * (if i % 2 == 0 { 0.54 } else { 0.28 }))
+}
+
+priv fn Screen.draw_map(mut s: Screen, app: App) {
+    let here = level(app.cursor)
+    draw_vessel(mut s, app.game.clock, here.wall, here.deep)
+    for i in 1..LEVELS {
+        let (a, b) = (map_spot(s.w, s.h, i - 1), map_spot(s.w, s.h, i))
+        let open = app.save.unlocked(i)
+        for k in 0..80 {
+            let t = k.to_f64() / 79.0
+            let ease = t * t * (3.0 - 2.0 * t)
+            let (x, y) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * ease)
+            let lit = (k + 160 - app.game.clock % 80) % 20 < 4
+            let c = if !open { 0x4A4050 } else if lit { 0xFF8A8A } else { 0xC0242F }
+            s.dot(cellof(x), cellof(y), c, 256)
+            s.dot(cellof(x), cellof(y) + 1, c, 256)
+        }
+    }
+    for i in 0..LEVELS {
+        let (x, y) = map_spot(s.w, s.h, i)
+        let c = if app.save.unlocked(i) { level(i).wall } else { 0x4A4050 }
+        // Locked levels are small and quiet.
+        let size: f64 = if app.save.unlocked(i) { 4.2 } else { 2.6 }
+        s.blob(x, y, size, size, mix(c, 0xFFFFFF, if app.save.unlocked(i) { 90 } else { 0 }), mix(c, 0, 90))
+        if i == app.cursor {
+            s.ring(x, y, 5.0 + beat(app.game.clock) * 1.2, 0xFFE66D, 256)
+            draw_cell(mut s, x, y - 9.0, 0.7, app.game.clock, app.save.look)
+        }
+    }
+}
+
+priv fn stars_text(n: u64) -> str {
+    let out = ""
+    for i in 0..3 { out.push(if i < n { "★" } else { "☆" }) }
+    out
+}
+
+priv fn map_text(mut grid: terminal.Grid, app: App, rows: i64) {
+    header(mut grid, " CAMPAIGN   Stars ${app.save.total()}/${LEVELS * 3}")
+    for i in 0..LEVELS {
+        let (x, y) = map_spot(grid.cols.to_i64(), (rows - 1) * 2, i)
+        let row = cellof(y) / 2 + 4
+        let open = app.save.unlocked(i)
+        if open { write(mut grid, cellof(x) - 1, row, stars_text(app.save.stars[i]), 0xFFE66D, 0x1E040B) }
+    }
+    let l = level(app.cursor)
+    let open = app.save.unlocked(app.cursor)
+    centered(mut grid, rows - 5, " ${app.cursor + 1}. ${l.name}${if l.boss { "  (boss)" } else { "" }} ", 0xFFFFFF)
+    centered(mut grid, rows - 4, if open { " ${l.tip} " } else { " Locked: beat the level before it " }, 0xCFC9F5)
+    centered(mut grid, rows - 2, " ←/→ choose   ENTER play   ESC back ", 0xFFE66D)
+}
+
+priv fn custom_text(mut grid: terminal.Grid, app: App, cols: i64, rows: i64) {
+    header(mut grid, " CUSTOMISE YOUR CELL")
+    let k = app.save.look
+    let lines: [(str, str); 4] = [
+        ("Class ", class_name(k.class)), ("Body  ", color_name(k.body)),
+        ("Shots ", color_name(k.shot)), ("Shape ", shape_name(k.shape)),
+    ]
+    let top = rows / 2 - 5
+    let i: u64 = 0
+    for line in lines {
+        let on = i == app.cursor
+        let text = if on { " ${line.0} ◀ ${line.1} ▶ " } else { " ${line.0}   ${line.1}   " }
+        write(mut grid, cols / 10, top + i.to_i64() * 2, text, if on { 0xFFE66D } else { 0xCFC9F5 }, 0x12061E)
+        i += 1
+    }
+    centered(mut grid, rows - 4, " ${class_tip(k.class)} ", 0x8BE9FD)
+    centered(mut grid, rows - 2, " ↑/↓ pick   ←/→ change   ENTER or ESC save ", 0xFFE66D)
+}
+
+priv fn play_text(mut grid: terminal.Grid, g: Game, mid: i64) {
+    match g.phase {
+        .Title => {}
+        .Paused => {
+            centered(mut grid, mid, " PAUSED ", 0xFFFFFF)
+            centered(mut grid, mid + 1, " P: resume    Q: leave ", 0xFFE66D)
+        }
+        .Won => {
+            let last = g.level == .Some(LEVELS - 1)
+            centered(mut grid, mid - 3, if last { " THE BODY IS SAVED! " } else { " ${scene(g).name} IS CLEAN " }, 0x7ED957)
+            centered(mut grid, mid - 1, " ${stars_text(g.stars)} ", 0xFFE66D)
+            centered(mut grid, mid, " Score ${g.score}    Kills ${g.kills}    Time ${g.tick / 30}s ", 0xFFFFFF)
+            if last { centered(mut grid, mid + 1, " Patient Zero is gone. Thank you, cell. ", 0xCFC9F5) }
+            centered(mut grid, mid + 3, " ENTER to continue ", 0xFFE66D)
+        }
+        .Over => {
+            centered(mut grid, mid - 2, " THE INFECTION WON ", 0xFF4048)
+            centered(mut grid, mid, " Score ${g.score}    Wave ${g.wave}    Kills ${g.kills} ", 0xFFFFFF)
+            if (g.level is .None) && g.score > 0 && g.score == g.best { centered(mut grid, mid + 1, " New best! ", 0x7ED957) }
+            centered(mut grid, mid + 3, " ENTER: try again    Q: leave ", 0xFFE66D)
+        }
+        .Playing => {
+            let boss = g.enemies.any { e => e.kind == .Boss }
+            if g.tick % WAVE_TICKS < 60 {
+                if boss {
+                    centered(mut grid, 4, " SUPERBUG! ", 0xFF4048)
+                } else if g.finale {
+                    centered(mut grid, 4, " CLEAR THE REST ", 0x7ED957)
+                } else {
+                    centered(mut grid, 4, " ${scene(g).name}: WAVE ${g.wave} ", 0xFFE66D)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,165 @@
+/// The browser host's side: a game behind an opaque handle, driven by `web/index.src.html`.
+/// The page draws text and buttons itself from `leuk_state`; pixels come from `leuk_frame`.
+namespace leukocyte
+
+priv struct Web { app: App, screen: Screen }
+
+/// Opens a game from a saved text (may be empty). Returns 0 on failure.
+@export("leuk_new")
+pub fn leuk_new(w: u32, h: u32, seed: u64, save: [u8]) -> u64 {
+    let progress = try { Save.from_text(std.text.from_utf8_slice(save)?) } catch { std.Malformed { .. } => Save {} }
+    let app = App.new(w.to_f64(), h.to_f64(), seed, move progress)
+    app.game.releases = true
+    std.hot.try_box_new<Web>(Web { app, screen: Screen.new() }).ok() ?? 0
+}
+
+/// Runs `ticks` steps and paints RGBA into `out`, which holds `w * h * 4` bytes.
+@export("leuk_frame")
+pub fn leuk_frame(game: u64, w: u32, h: u32, ticks: u32, mut out: [u8]) {
+    let _ = std.hot.try_with_box_mut<Web, ()>(game) { mut g =>
+        g.app.game.resize(w.to_f64(), h.to_f64())
+        for _ in 0..ticks { g.app.step() }
+        g.screen.render(g.app, w.to_i64(), h.to_i64())
+        let i: u64 = 0
+        for p in g.screen.px {
+            if i + 4 > out.len() { break }
+            out[i] = (p >> 16 & 255).to_u8()
+            out[i + 1] = (p >> 8 & 255).to_u8()
+            out[i + 2] = (p & 255).to_u8()
+            out[i + 3] = 255
+            i += 4
+        }
+    }
+}
+
+priv fn copy_out(text: str, mut out: [u8]) -> u32 {
+    if text.len() > out.len() { return 0 }
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    text.len().to_u32()
+}
+
+priv fn number_list(xs: [u64]) -> str {
+    let out = "["
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        out.push("${xs[i]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn state_json(a: App, screen: Screen) -> str {
+    // Map positions in thousandths of the picture, x then y for each level.
+    let spots: Vec<u64> = []
+    for i in 0..LEVELS {
+        let (x, y) = map_spot(screen.w, screen.h, i)
+        spots.push((x * 1000.0 / std.num.max(screen.w, 1).to_f64()).to_u64())
+        spots.push((y * 1000.0 / std.num.max(screen.h, 1).to_f64()).to_u64())
+    }
+    let g = a.game
+    let page: u64 = match a.page { .Menu => 0, .Map => 1, .Custom => 2, .Play => 3 }
+    let phase: u64 = match g.phase { .Title => 0, .Playing => 1, .Paused => 2, .Won => 3, .Over => 4 }
+    let boss: i64 = -1
+    for e in g.enemies { if e.kind == .Boss { boss = std.num.max(e.hp, 0) * 100 / e.max_hp } }
+    let lvl: i64 = if g.level is .Some(i) { i.to_i64() } else { -1 }
+    let k = a.save.look
+    let out = "{\"page\":$page,\"phase\":$phase,\"cursor\":${a.cursor},\"hp\":${g.hp},\"maxHp\":${g.max_hp}"
+    out.push(",\"charge\":${g.charge},\"power\":${g.power},\"shield\":${g.shield},\"rapid\":${g.rapid},\"fever\":${g.fever}")
+    out.push(",\"wave\":${g.wave},\"score\":${g.score},\"kills\":${g.kills},\"tick\":${g.tick},\"finale\":${g.finale}")
+    out.push(",\"level\":$lvl,\"place\":\"${scene(g).name}\",\"boss\":$boss,\"won\":${g.stars},\"best\":${a.save.best}")
+    out.push(",\"stars\":${number_list(a.save.stars)},\"look\":${number_list([k.class, k.body, k.shot, k.shape])}")
+    out.push(",\"spots\":${number_list(spots)}}")
+    out
+}
+
+/// Writes the state as JSON and returns its length.
+@export("leuk_state")
+pub fn leuk_state(game: u64, mut out: [u8]) -> u32 {
+    let text = std.hot.try_with_box<Web, str>(game) { g => state_json(g.app, g.screen) } ?? ""
+    copy_out(text, mut out)
+}
+
+/// Writes the save text and returns its length.
+@export("leuk_save")
+pub fn leuk_save(game: u64, mut out: [u8]) -> u32 {
+    let text = std.hot.try_with_box<Web, str>(game) { g => g.app.save.to_text() } ?? ""
+    copy_out(text, mut out)
+}
+
+/// Writes the names and tips of everything as JSON and returns its length.
+@export("leuk_catalog")
+pub fn leuk_catalog(mut out: [u8]) -> u32 {
+    let t = "{\"levels\":["
+    for i in 0..LEVELS {
+        let l = level(i)
+        if i > 0 { t.push(",") }
+        t.push("{\"name\":\"${l.name}\",\"tip\":\"${l.tip}\",\"waves\":${l.waves},\"boss\":${l.boss}}")
+    }
+    t.push("],\"classes\":[")
+    for i in 0..CLASSES {
+        if i > 0 { t.push(",") }
+        t.push("{\"name\":\"${class_name(i)}\",\"tip\":\"${class_tip(i)}\"}")
+    }
+    t.push("],\"colors\":[")
+    for i in 0..COLORS { t.push("${if i > 0 { "," } else { "" }}{\"name\":\"${color_name(i)}\",\"rgb\":${color(i)}}") }
+    t.push("],\"shapes\":[")
+    for i in 0..SHAPES { t.push("${if i > 0 { "," } else { "" }}\"${shape_name(i)}\"") }
+    t.push("]}")
+    copy_out(t, mut out)
+}
+
+/// A key went down (`kind` 1), repeated (2) or up (3). Codes 1 to 4 are up, down, left, right;
+/// 5 is Enter, 6 Escape; others are ASCII.
+@export("leuk_key")
+pub fn leuk_key(game: u64, code: u32, kind: u32) {
+    let key = match code {
+        1 => terminal.KEY_UP, 2 => terminal.KEY_DOWN, 3 => terminal.KEY_LEFT, 4 => terminal.KEY_RIGHT,
+        5 => terminal.KEY_ENTER, 6 => terminal.KEY_ESCAPE, _ => code,
+    }
+    let _ = std.hot.try_with_box_mut<Web, ()>(game) { mut g =>
+        // Quitting means nothing in a tab.
+        let _ = handle(mut g.app, terminal.Event.Key { code: key, mods: 0, kind: kind.to_u8() })
+    }
+}
+
+/// Steers towards a pixel; a negative `x` lets go.
+@export("leuk_aim")
+pub fn leuk_aim(game: u64, x: f64, y: f64) {
+    let _ = std.hot.try_with_box_mut<Web, ()>(game) { mut g =>
+        g.app.game.target = if x < 0.0 { .None } else { .Some((x, y)) }
+    }
+}
+
+/// Where the cell is: `x * 65536 + y`, in whole pixels.
+@export("leuk_where")
+pub fn leuk_where(game: u64) -> u32 {
+    std.hot.try_with_box<Web, u32>(game) { g => g.app.game.x.to_u32() * 65536 + g.app.game.y.to_u32() } ?? 0
+}
+
+/// Presses a button: 0 picks entry `n` of the page, 1 and 2 change customise row `n` back and
+/// forward, 3 goes back, 4 toggles pause, 5 fires the shockwave, 6 continues, 7 pauses,
+/// 8 selects level `n` on the map.
+@export("leuk_tap")
+pub fn leuk_tap(game: u64, what: u32, n: u32) {
+    let _ = std.hot.try_with_box_mut<Web, ()>(game) { mut g =>
+        match what {
+            0 => {
+                g.app.cursor = n.to_u64() % (if g.app.page == .Map { LEVELS } else { 4 })
+                let _ = g.app.choose()
+            }
+            1 | 2 => if g.app.page == .Custom {
+                g.app.cursor = n.to_u64() % 4
+                g.app.move_cursor(if what == 1 { .Left } else { .Right })
+            },
+            3 => { let _ = g.app.back() }
+            4 => g.app.toggle_pause(),
+            5 => { let _ = g.app.game.pulse() }
+            6 => { let _ = g.app.choose() }
+            8 => if g.app.page == .Map { g.app.cursor = n.to_u64() % LEVELS },
+            _ => {
+                g.app.game.held = [0, 0, 0, 0]
+                if g.app.game.phase == .Playing { g.app.game.phase = .Paused }
+            }
+        }
+    }
+}

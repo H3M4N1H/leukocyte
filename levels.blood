@@ -1,0 +1,81 @@
+/// The campaign's levels, and the looks and classes a player can pick.
+namespace leukocyte
+
+pub const LEVELS: u64 = 8
+pub const COLORS: u64 = 8
+pub const SHAPES: u64 = 4
+pub const CLASSES: u64 = 4
+
+pub struct Level {
+    pub name: str,
+    pub tip: str,
+    /// Vessel wall and blood colours.
+    pub wall: u32,
+    pub deep: u32,
+    pub waves: u64,
+    /// Scales enemy health, speed and spawn rate.
+    pub threat: u64,
+    /// Spawn chances in percent; bacteria fill the rest.
+    pub virus: u64 = 0,
+    pub parasite: u64 = 0,
+    pub fungus: u64 = 0,
+    pub boss: bool = false,
+    /// Strength of the up and down current.
+    pub gust: f64 = 0.0,
+}
+
+pub fn level(i: u64) -> Level {
+    match i {
+        0 => Level { name: "Fingertip", tip: "A small cut. Keep the bacteria out.", wall: 0xB3202C, deep: 0x3A0710, waves: 2, threat: 1 },
+        1 => Level { name: "Arm Vein", tip: "Viruses weave. Lead your shots.", wall: 0xA8324A, deep: 0x35081A, waves: 2, threat: 2, virus: 35 },
+        2 => Level { name: "Lungs", tip: "Every breath pushes you. First superbug!", wall: 0xD06A7C, deep: 0x3B1420, waves: 2, threat: 2, virus: 30, boss: true, gust: 0.10 },
+        3 => Level { name: "Liver", tip: "Parasites hunt you down.", wall: 0x8A3B1E, deep: 0x2B0F08, waves: 3, threat: 3, virus: 20, parasite: 25 },
+        4 => Level { name: "Gut", tip: "Fungi stop and spit spores.", wall: 0x9A7B2E, deep: 0x2A1D08, waves: 3, threat: 3, virus: 15, parasite: 10, fungus: 25, boss: true },
+        5 => Level { name: "Kidney", tip: "A viral swarm. Save your shockwave.", wall: 0x8A2C6B, deep: 0x280A24, waves: 3, threat: 4, virus: 70, fungus: 10 },
+        6 => Level { name: "Heart", tip: "Strong currents, and a superbug.", wall: 0xE0303C, deep: 0x4A0610, waves: 3, threat: 5, virus: 25, parasite: 20, fungus: 15, boss: true, gust: 0.16 },
+        _ => Level { name: "Brain", tip: "Patient Zero is here. End it.", wall: 0xB58CA8, deep: 0x1E1030, waves: 4, threat: 5, virus: 25, parasite: 12, fungus: 12, boss: true },
+    }
+}
+
+/// What the player picked on the customise screen.
+@derive(Copy, Eq, Show)
+pub struct Look { pub body: u64 = 0, pub shot: u64 = 1, pub shape: u64 = 0, pub class: u64 = 0 }
+
+pub fn color(i: u64) -> u32 {
+    match i {
+        0 => 0xF4F1FF, 1 => 0x8BE9FD, 2 => 0xFFD166, 3 => 0xFF8FC7,
+        4 => 0x9BF6A3, 5 => 0xB79CFF, 6 => 0xFF8C5A, _ => 0xFF5A6E,
+    }
+}
+
+pub fn color_name(i: u64) -> str {
+    match i {
+        0 => "Pearl", 1 => "Ice", 2 => "Gold", 3 => "Rose",
+        4 => "Mint", 5 => "Violet", 6 => "Amber", _ => "Ruby",
+    }
+}
+
+pub fn shape_name(i: u64) -> str {
+    match i { 0 => "Amoeba", 1 => "Spiky", 2 => "Smooth", _ => "Orbiter" }
+}
+
+pub fn class_name(i: u64) -> str {
+    match i { 0 => "Neutrophil", 1 => "Macrophage", 2 => "T-Cell", _ => "Medic" }
+}
+
+pub fn class_tip(i: u64) -> str {
+    match i {
+        0 => "All-rounder: 100 health",
+        1 => "Tank: 140 health, starts with shields, slow",
+        2 => "Scout: fires and moves fast, 75 health",
+        _ => "Healer: red cells heal 4, 90 health",
+    }
+}
+
+pub fn class_hp(i: u64) -> i64 {
+    match i { 0 => 100, 1 => 140, 2 => 75, _ => 90 }
+}
+
+pub fn class_speed(i: u64) -> f64 {
+    match i { 1 => 0.8, 2 => 1.3, _ => 1.0 }
+}
